@@ -191,3 +191,122 @@ def edit_touches_span(s: int, e: int, has_text: bool, ca: int, cb: int) -> bool:
     if has_text and s == e and ca < s < cb:
         return True
     return False
+
+
+# ---------------------------------------------------------------- 遮盖（脱敏）
+
+#: 每段连续遮盖文字在脱敏正文中的替代符。
+PLACEHOLDER = "[隐去]"
+
+
+def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """合并重叠或首尾相接的区间，返回按起点排序的极大区间。"""
+    out: list[tuple[int, int]] = []
+    for a, b in sorted(intervals):
+        if a >= b:
+            continue
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def redacted_runs(pieces: list[dict],
+                  orig_marks: list[tuple[int, int]],
+                  ins_marks: dict[int, list[tuple[int, int]]]) -> list[tuple[int, int]]:
+    """把源坐标上的遮盖标记投影为当前版字符坐标中的极大连续遮盖段。
+
+    orig_marks 使用原文坐标；ins_marks 的键为勘误号，值为该笔写入文本的
+    坐标。返回的区间都是当前版 [start, end) 字符区间，且已合并相邻段。
+    """
+    marks: list[tuple[int, int]] = []
+    pos = 0
+    for p in pieces:
+        plen = p["b"] - p["a"]
+        if plen == 0:
+            continue
+        if p["kind"] == "orig":
+            spans = orig_marks
+        elif p["kind"] == "ins":
+            spans = ins_marks.get(p["src"], [])
+        else:  # seam
+            spans = []
+        for ma, mb in spans:
+            lo, hi = max(ma, p["a"]), min(mb, p["b"])
+            if lo < hi:
+                marks.append((pos + lo - p["a"], pos + hi - p["a"]))
+        pos += plen
+    return merge_intervals(marks)
+
+
+def range_to_source(pieces: list[dict], s: int, e: int
+                    ) -> tuple[list[tuple[int | None, int, int]], set[int]]:
+    """把当前版区间 [s, e) 拆解为源坐标区间。
+
+    返回 ([(src, a, b), ...], 触及的勘误号集合)。src 为 None 表示原文，
+    否则为该笔勘误写入的文本。零长的接缝不产生区间。
+    """
+    out: list[tuple[int | None, int, int]] = []
+    touched: set[int] = set()
+    pos = 0
+    for p in pieces:
+        plen = p["b"] - p["a"]
+        if plen:
+            lo, hi = max(s, pos), min(e, pos + plen)
+            if lo < hi:
+                a = p["a"] + (lo - pos)
+                b = p["a"] + (hi - pos)
+                src = p["src"] if p["kind"] == "ins" else None
+                out.append((src, a, b))
+                if p["kind"] == "ins":
+                    touched.add(p["src"])
+        pos += plen
+    return out, touched
+
+
+def redaction_touched(s: int, e: int, has_text: bool,
+                      runs: list[tuple[int, int]]) -> bool:
+    """判断一笔编辑是否触及遮盖文字。
+
+    改删到任一遮盖字符（区间相交），或在两个遮盖字符之间插字（严格落在
+    某段遮盖内部）即视为触及；落在遮盖段边界上的插入不算。
+    """
+    if s < e and any(max(s, a) < min(e, b) for a, b in runs):
+        return True
+    if has_text and s == e and any(a < s < b for a, b in runs):
+        return True
+    return False
+
+
+def render_redacted(text: str, runs: list[tuple[int, int]],
+                    placeholder: str = PLACEHOLDER) -> str:
+    """把每一段连续遮盖文字替换为一个 placeholder（相邻段合并为一段）。"""
+    out: list[str] = []
+    last = 0
+    for a, b in runs:
+        out.append(text[last:a])
+        out.append(placeholder)
+        last = b
+    out.append(text[last:])
+    return "".join(out)
+
+
+def redacted_offset(x: int, runs: list[tuple[int, int]],
+                    placeholder: str = PLACEHOLDER) -> int:
+    """把当前版字符偏移 x 换算为脱敏正文中的偏移。
+
+    遮盖段整体被一个 placeholder 取代，因此每个位于 x 之前的完整遮盖段
+    都会让偏移减少“遮盖长度 - placeholder 长度”。
+    """
+    delta = 0
+    plen = len(placeholder)
+    for a, b in runs:
+        if b <= x:
+            delta += (b - a) - plen
+        elif a < x < b:
+            # 落在遮盖段内部：贴到 placeholder 末尾（有效标注不会走到这里）
+            return a - delta + plen
+        else:
+            break
+    return x - delta

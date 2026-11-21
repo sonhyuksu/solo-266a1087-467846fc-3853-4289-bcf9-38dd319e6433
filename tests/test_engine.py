@@ -175,5 +175,68 @@ class TouchSpanTest(unittest.TestCase):
         self.assertFalse(T(8, 8, True, 4, 8))
 
 
+class RedactionTest(unittest.TestCase):
+    def setUp(self):
+        # ABCDEF
+        self.pieces = [engine.piece("orig", None, 0, 6)]
+
+    def test_merge_intervals(self):
+        self.assertEqual(engine.merge_intervals([(1, 3), (3, 5), (7, 8)]),
+                         [(1, 5), (7, 8)])
+        self.assertEqual(engine.merge_intervals([(4, 6), (1, 3), (2, 5)]),
+                         [(1, 6)])
+        self.assertEqual(engine.merge_intervals([(2, 2)]), [])
+
+    def test_redacted_runs_follow_pieces(self):
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 2),
+                  engine.piece("orig", None, 2, 6)]
+        runs = engine.redacted_runs(pieces, [(0, 2)], {1: [(0, 2)]})
+        # 原文 [0,2) 与勘误 1 写入的整段在当前版首尾相接 -> 合并为 [0,4)
+        self.assertEqual(runs, [(0, 4)])
+        # 互不相接的标记保持分离
+        runs = engine.redacted_runs(pieces, [(0, 1)], {1: [(1, 2)]})
+        self.assertEqual(runs, [(0, 1), (3, 4)])
+
+    def test_render_redacted_one_placeholder_per_run(self):
+        text = "ABCDEF"
+        self.assertEqual(engine.render_redacted(text, [(1, 3), (4, 6)]),
+                         "A[隐去]D[隐去]")
+        self.assertEqual(engine.render_redacted(text, []), text)
+
+    def test_redacted_offset(self):
+        runs = [(1, 3)]                      # 遮盖 2 字，替换为 4 字
+        self.assertEqual(engine.redacted_offset(0, runs), 0)
+        self.assertEqual(engine.redacted_offset(1, runs), 1)
+        self.assertEqual(engine.redacted_offset(3, runs), 5)
+        self.assertEqual(engine.redacted_offset(5, runs), 7)
+
+    def test_redaction_touched_rules(self):
+        runs = [(2, 4)]
+        T = engine.redaction_touched
+        self.assertTrue(T(3, 4, False, runs))     # 改删遮盖章
+        self.assertTrue(T(2, 4, True, runs))      # 替换遮盖文字
+        self.assertTrue(T(3, 3, True, runs))      # 两个遮盖字之间插字
+        self.assertFalse(T(2, 2, True, runs))     # 遮盖段起点边界
+        self.assertFalse(T(4, 4, True, runs))     # 遮盖段终点边界
+        self.assertFalse(T(0, 2, True, runs))     # 紧邻但不相交
+        self.assertFalse(T(4, 6, True, runs))     # 紧邻但不相交
+
+    def test_range_to_source_splits_at_pieces(self):
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 3),
+                  engine.piece("orig", None, 2, 6)]
+        spans, touched = engine.range_to_source(pieces, 1, 4)
+        self.assertEqual(spans, [(None, 1, 2), (1, 0, 2)])
+        self.assertEqual(touched, {1})
+
+    def test_range_to_source_skips_seam(self):
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("seam", 1, 0, 0),
+                  engine.piece("orig", None, 5, 8)]
+        spans, _ = engine.range_to_source(pieces, 1, 4)
+        self.assertEqual(spans, [(None, 1, 2), (None, 5, 7)])
+
+
 if __name__ == "__main__":
     unittest.main()
